@@ -1,0 +1,192 @@
+services:
+  postgres:
+    image: postgres:16.4
+    container_name: ${PROJECT_NAME:-sandbox-data-stack}-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-sandbox}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-sandbox}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - sandbox_net
+
+  minio:
+    image: minio/minio:RELEASE.2024-08-03T04-33-23Z
+    container_name: ${PROJECT_NAME:-sandbox-data-stack}-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin123}
+    ports:
+      - "${MINIO_API_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9000/minio/health/live || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - sandbox_net
+
+  pgadmin:
+    image: dpage/pgadmin4:8.11
+    container_name: ${PROJECT_NAME:-sandbox-data-stack}-pgadmin
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL:-admin@example.com}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD:-admin}
+    ports:
+      - "${PGADMIN_PORT:-5050}:80"
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost/misc/ping || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - sandbox_net
+
+  jupyter:
+    image: jupyter/base-notebook
+    container_name: ${PROJECT_NAME:-sandbox-data-stack}-jupyter
+    restart: unless-stopped
+    environment:
+      JUPYTER_TOKEN: ${JUPYTER_TOKEN:-change-me}
+    command: start-notebook.py --ServerApp.token=${JUPYTER_TOKEN:-change-me} --ServerApp.password='' --ServerApp.allow_origin='*'
+    ports:
+      - "${JUPYTER_PORT:-8888}:8888"
+    volumes:
+      - notebooks_data:/home/jovyan/work
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8888/api || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - sandbox_net
+
+  dagster-user-code:
+    build:
+      context: ./dagster
+      dockerfile: Dockerfile
+    container_name: ${PROJECT_NAME:-sandbox-data-stack}-dagster-user-code
+    restart: unless-stopped
+    environment:
+      DAGSTER_HOME: /opt/dagster/dagster_home
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-sandbox}
+    command: dagster api grpc -h 0.0.0.0 -p 4000 -m user_code.definitions
+    ports:
+      - "${DAGSTER_GRPC_PORT:-4000}:4000"
+    volumes:
+      - ./dagster:/opt/dagster/app
+      - ./dagster/dagster.yaml:/opt/dagster/dagster_home/dagster.yaml:ro
+      - dagster_home:/opt/dagster/dagster_home
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import dagster, user_code.definitions\" || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - sandbox_net
+
+  dagster-webserver:
+    build:
+      context: ./dagster
+      dockerfile: Dockerfile
+    container_name: ${PROJECT_NAME:-sandbox-data-stack}-dagster-webserver
+    restart: unless-stopped
+    environment:
+      DAGSTER_HOME: /opt/dagster/dagster_home
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-sandbox}
+    command: dagster-webserver -h 0.0.0.0 -p 3000 -w /opt/dagster/app/workspace.yaml
+    ports:
+      - "${DAGSTER_WEBSERVER_PORT:-3000}:3000"
+    volumes:
+      - ./dagster:/opt/dagster/app
+      - ./dagster/dagster.yaml:/opt/dagster/dagster_home/dagster.yaml:ro
+      - dagster_home:/opt/dagster/dagster_home
+    depends_on:
+      postgres:
+        condition: service_healthy
+      dagster-user-code:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:3000/server_info || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - sandbox_net
+
+  dagster-daemon:
+    build:
+      context: ./dagster
+      dockerfile: Dockerfile
+    container_name: ${PROJECT_NAME:-sandbox-data-stack}-dagster-daemon
+    restart: unless-stopped
+    environment:
+      DAGSTER_HOME: /opt/dagster/dagster_home
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-sandbox}
+    command: dagster-daemon run
+    volumes:
+      - ./dagster:/opt/dagster/app
+      - ./dagster/dagster.yaml:/opt/dagster/dagster_home/dagster.yaml:ro
+      - dagster_home:/opt/dagster/dagster_home
+    depends_on:
+      postgres:
+        condition: service_healthy
+      dagster-user-code:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import dagster\" || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - sandbox_net
+
+networks:
+  sandbox_net:
+    name: ${PROJECT_NAME:-sandbox-data-stack}-net
+    driver: bridge
+
+volumes:
+  postgres_data:
+    name: ${PROJECT_NAME:-sandbox-data-stack}-postgres-data
+  minio_data:
+    name: ${PROJECT_NAME:-sandbox-data-stack}-minio-data
+  pgadmin_data:
+    name: ${PROJECT_NAME:-sandbox-data-stack}-pgadmin-data
+  notebooks_data:
+    name: ${PROJECT_NAME:-sandbox-data-stack}-notebooks-data
+  dagster_home:
+    name: ${PROJECT_NAME:-sandbox-data-stack}-dagster-home
